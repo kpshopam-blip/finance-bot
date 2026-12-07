@@ -3,7 +3,7 @@ import datetime
 from flask import Flask, request, abort
 from linebot import LineBotApi, WebhookHandler
 from linebot.exceptions import InvalidSignatureError, LineBotApiError
-from linebot.models import MessageEvent, TextMessage, TextSendMessage, JoinEvent, FileMessage, MemberJoinedEvent
+from linebot.models import MessageEvent, TextMessage, TextSendMessage, JoinEvent, FileMessage, MemberJoinedEvent, MemberLeftEvent
 import gspread
 from oauth2client.service_account import ServiceAccountCredentials
 
@@ -248,28 +248,64 @@ def handle_join(event):
     line_bot_api.reply_message(event.reply_token, TextSendMessage(text=reply_msg))
 
 # ==========================================
-# บันทึกรายชื่อสมาชิกใหม่ที่เข้ากลุ่มแบบเงียบๆ (ถูกกฎ LINE Messaging API)
+# บันทึกรายชื่อสมาชิกใหม่ที่เข้ากลุ่ม / ออกจากกลุ่ม แบบเงียบๆ (ถูกกฎ LINE Messaging API)
 # ==========================================
-def log_joined_members(group_id, members):
+MEMBER_LOG_HEADERS = [
+    "วัน-เวลาที่เข้า (เวลาไทย)",
+    "ชื่อกลุ่ม",
+    "Group ID",
+    "ชื่อ LINE",
+    "User ID",
+    "รูปโปรไฟล์",
+    "สถานะ",
+    "วัน-เวลาที่ออก/โดนลบ (เวลาไทย)"
+]
+
+def get_th_time_str():
     th_tz = datetime.timezone(datetime.timedelta(hours=7))
-    joined_time = datetime.datetime.now(th_tz).strftime("%Y-%m-%d %H:%M:%S")
+    return datetime.datetime.now(th_tz).strftime("%Y-%m-%d %H:%M:%S")
+
+def get_member_log_sheet():
+    sh = get_or_create_worksheet(MEMBER_LOG_SHEET_NAME, headers=MEMBER_LOG_HEADERS)
+    first_row = sh.row_values(1)
+    if not first_row:
+        sh.append_row(MEMBER_LOG_HEADERS)
+    elif len(first_row) < len(MEMBER_LOG_HEADERS):
+        for col_idx in range(len(first_row), len(MEMBER_LOG_HEADERS)):
+            sh.update_cell(1, col_idx + 1, MEMBER_LOG_HEADERS[col_idx])
+    return sh
+
+def log_joined_members(group_id, members):
+    joined_time = get_th_time_str()
     group_name = sync_group_name(group_id)
 
-    headers = [
-        "วัน-เวลา (เวลาไทย)",
-        "ชื่อกลุ่ม",
-        "Group ID",
-        "ชื่อ LINE",
-        "User ID",
-        "รูปโปรไฟล์"
-    ]
-
     try:
-        sh = get_or_create_worksheet(MEMBER_LOG_SHEET_NAME, headers=headers)
+        sh = get_member_log_sheet()
+        all_rows = sh.get_all_values()
+
         for member in members:
             user_id = getattr(member, 'user_id', '')
             if not user_id:
                 continue
+
+            # เช็กประวัติย้อนหลังในชีตจาก User ID
+            same_group_count = 0
+            other_group_count = 0
+            for row in all_rows[1:]:
+                row_group_id = row[2].strip() if len(row) > 2 and row[2] else ""
+                row_user_id = row[4].strip() if len(row) > 4 and row[4] else ""
+                if row_user_id == user_id:
+                    if row_group_id == group_id:
+                        same_group_count += 1
+                    else:
+                        other_group_count += 1
+
+            if same_group_count > 0:
+                status = f"⚠️ กลับเข้ามาซ้ำ (ครั้งที่ {same_group_count + 1})"
+            elif other_group_count > 0:
+                status = f"เข้ากลุ่มใหม่ (เคยมีประวัติกลุ่มอื่น {other_group_count} ครั้ง)"
+            else:
+                status = "เข้ากลุ่มใหม่"
 
             try:
                 profile = line_bot_api.get_group_member_profile(group_id, user_id)
@@ -284,18 +320,76 @@ def log_joined_members(group_id, members):
                 display_name = "ไม่ทราบชื่อ (ดึงข้อมูลไม่ได้)"
                 picture_url = ""
 
-            sh.append_row([
+            new_row = [
                 joined_time,
                 group_name,
                 group_id,
                 display_name,
                 user_id,
-                picture_url
-            ])
-            print(f"Logged joined member: {display_name} ({user_id}) in {group_name}")
+                picture_url,
+                status,
+                ""
+            ]
+            sh.append_row(new_row)
+            all_rows.append(new_row)
+            print(f"Logged joined member: {display_name} ({user_id}) in {group_name} [{status}]")
 
     except Exception as e:
         print(f"Error logging joined members: {e}")
+
+def log_left_members(group_id, members):
+    left_time = get_th_time_str()
+    group_name = sync_group_name(group_id)
+
+    try:
+        sh = get_member_log_sheet()
+        all_rows = sh.get_all_values()
+
+        for member in members:
+            user_id = getattr(member, 'user_id', '')
+            if not user_id:
+                continue
+
+            # หาแถวล่าสุดของ user_id นี้ในกลุ่มนี้ (ไล่จากล่างขึ้นบน)
+            target_row_index = None
+            previous_status = ""
+            for idx in range(len(all_rows) - 1, 0, -1):
+                row = all_rows[idx]
+                row_group_id = row[2].strip() if len(row) > 2 and row[2] else ""
+                row_user_id = row[4].strip() if len(row) > 4 and row[4] else ""
+                row_left_time = row[7].strip() if len(row) > 7 and row[7] else ""
+                if row_group_id == group_id and row_user_id == user_id and not row_left_time:
+                    target_row_index = idx + 1  # Google Sheet แถวเริ่มที่ 1
+                    previous_status = row[6].strip() if len(row) > 6 and row[6] else ""
+                    break
+
+            if target_row_index:
+                if "กลับเข้ามาซ้ำ" in previous_status:
+                    new_status = f"ออกจากกลุ่ม / โดนลบแล้ว (เดิม: {previous_status})"
+                else:
+                    new_status = "ออกจากกลุ่ม / โดนลบแล้ว"
+
+                sh.update_cell(target_row_index, 7, new_status)
+                sh.update_cell(target_row_index, 8, left_time)
+                print(f"Updated left member: {user_id} in {group_name} at row {target_row_index}")
+            else:
+                # กรณีเป็นคนที่อยู่ในกลุ่มก่อนเริ่มระบบบันทึก -> เก็บ User ID ไว้เพื่อจับถ้าแอบกลับเข้ามาอีก
+                new_row = [
+                    "-",
+                    group_name,
+                    group_id,
+                    "ไม่ทราบชื่อ (เข้าก่อนเริ่มบันทึก)",
+                    user_id,
+                    "",
+                    "ออกจากกลุ่ม / โดนลบแล้ว",
+                    left_time
+                ]
+                sh.append_row(new_row)
+                all_rows.append(new_row)
+                print(f"Logged left member (no prior join record): {user_id} in {group_name}")
+
+    except Exception as e:
+        print(f"Error logging left members: {e}")
 
 @handler.add(MemberJoinedEvent)
 def handle_member_joined(event):
@@ -308,6 +402,18 @@ def handle_member_joined(event):
         return
 
     log_joined_members(group_id, members)
+
+@handler.add(MemberLeftEvent)
+def handle_member_left(event):
+    if event.source.type != 'group':
+        return
+
+    group_id = event.source.group_id
+    members = event.left.members if event.left and event.left.members else []
+    if not members:
+        return
+
+    log_left_members(group_id, members)
 
 # ==========================================
 # 🔥 ส่วนใหม่: จัดการไฟล์ (FileMessage) สำหรับนับสัญญา PDF

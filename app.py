@@ -3,7 +3,7 @@ import datetime
 from flask import Flask, request, abort
 from linebot import LineBotApi, WebhookHandler
 from linebot.exceptions import InvalidSignatureError, LineBotApiError
-from linebot.models import MessageEvent, TextMessage, TextSendMessage, JoinEvent, FileMessage
+from linebot.models import MessageEvent, TextMessage, TextSendMessage, JoinEvent, FileMessage, MemberJoinedEvent
 import gspread
 from oauth2client.service_account import ServiceAccountCredentials
 
@@ -11,6 +11,7 @@ from oauth2client.service_account import ServiceAccountCredentials
 LINE_CHANNEL_ACCESS_TOKEN = 'lVhohtPhKOMihlJw2qAqDhV7J+lNdDoeGbR9mpW0+lwx2cYnmV+qsKlnlOVXDa+Qo8JeSN8BuCBwg26S2n8VsC0lGd+1sWfO0yh8gkG2IIQGu8uSwDykY7FhYPTP6xcP/q7vcB8iEVdhuKN+UATwoAdB04t89/1O/w1cDnyilFU='
 LINE_CHANNEL_SECRET = '1e233aeba9151417a68ce59b5e0423e4'
 GOOGLE_SHEET_NAME = 'ระบบนับจำนวนเคส'
+MEMBER_LOG_SHEET_NAME = 'MemberLog'
 CREDENTIALS_FILE = 'credentials.json'
 ADMIN_SYNC_TOKEN = os.environ.get('ADMIN_SYNC_TOKEN', '').strip()
 
@@ -26,6 +27,19 @@ def get_worksheet(sheet_name):
     client = gspread.authorize(creds)
     sheet = client.open(GOOGLE_SHEET_NAME)
     return sheet.worksheet(sheet_name)
+
+def get_or_create_worksheet(sheet_name, headers=None):
+    scope = ['https://spreadsheets.google.com/feeds', 'https://www.googleapis.com/auth/drive']
+    creds = ServiceAccountCredentials.from_json_keyfile_name(CREDENTIALS_FILE, scope)
+    client = gspread.authorize(creds)
+    sheet = client.open(GOOGLE_SHEET_NAME)
+    try:
+        ws = sheet.worksheet(sheet_name)
+    except gspread.exceptions.WorksheetNotFound:
+        ws = sheet.add_worksheet(title=sheet_name, rows=1000, cols=10)
+        if headers:
+            ws.append_row(headers)
+    return ws
 
 # ==========================================
 # 🔧 ฟังก์ชันใหม่: ดึงชื่อกลุ่มจาก LINE และอัปเดตลง Sheet อัตโนมัติ
@@ -232,6 +246,68 @@ def handle_join(event):
     group_name = sync_group_name(group_id)
     reply_msg = f"✅ บันทึกชื่อร้านเรียบร้อย:\n{group_name}\n\nเริ่มงานได้เลยครับ!"
     line_bot_api.reply_message(event.reply_token, TextSendMessage(text=reply_msg))
+
+# ==========================================
+# บันทึกรายชื่อสมาชิกใหม่ที่เข้ากลุ่มแบบเงียบๆ (ถูกกฎ LINE Messaging API)
+# ==========================================
+def log_joined_members(group_id, members):
+    th_tz = datetime.timezone(datetime.timedelta(hours=7))
+    joined_time = datetime.datetime.now(th_tz).strftime("%Y-%m-%d %H:%M:%S")
+    group_name = sync_group_name(group_id)
+
+    headers = [
+        "วัน-เวลา (เวลาไทย)",
+        "ชื่อกลุ่ม",
+        "Group ID",
+        "ชื่อ LINE",
+        "User ID",
+        "รูปโปรไฟล์"
+    ]
+
+    try:
+        sh = get_or_create_worksheet(MEMBER_LOG_SHEET_NAME, headers=headers)
+        for member in members:
+            user_id = getattr(member, 'user_id', '')
+            if not user_id:
+                continue
+
+            try:
+                profile = line_bot_api.get_group_member_profile(group_id, user_id)
+                display_name = profile.display_name or "ไม่ระบุชื่อ"
+                picture_url = getattr(profile, 'picture_url', '') or ''
+            except LineBotApiError as e:
+                print(f"Cannot fetch profile for {user_id} in {group_id}: {e}")
+                display_name = "ไม่ทราบชื่อ (ดึงข้อมูลไม่ได้)"
+                picture_url = ""
+            except Exception as e:
+                print(f"Unexpected error fetching profile for {user_id}: {e}")
+                display_name = "ไม่ทราบชื่อ (ดึงข้อมูลไม่ได้)"
+                picture_url = ""
+
+            sh.append_row([
+                joined_time,
+                group_name,
+                group_id,
+                display_name,
+                user_id,
+                picture_url
+            ])
+            print(f"Logged joined member: {display_name} ({user_id}) in {group_name}")
+
+    except Exception as e:
+        print(f"Error logging joined members: {e}")
+
+@handler.add(MemberJoinedEvent)
+def handle_member_joined(event):
+    if event.source.type != 'group':
+        return
+
+    group_id = event.source.group_id
+    members = event.joined.members if event.joined and event.joined.members else []
+    if not members:
+        return
+
+    log_joined_members(group_id, members)
 
 # ==========================================
 # 🔥 ส่วนใหม่: จัดการไฟล์ (FileMessage) สำหรับนับสัญญา PDF
